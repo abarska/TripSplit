@@ -4,9 +4,10 @@
 #
 # Usage: verify.sh [--base <ref>] [--backup <branch>] [--expect-count N]
 #                  [--build-cmd "<cmd>"] [--allow-types "a|b|c"]
-#                  [--expect-outcome auto|success|error]
+#                  [--expect-outcome auto|success|error] [--style auto|conventional|custom]
 #
-#   --base            base of the rewritten range (default: merge-base HEAD main|master|origin/HEAD)
+#   --base            base of the rewritten range (default: merge-base HEAD main|master|origin/HEAD;
+#                     REQUIRED on main/master/the default branch, where that merge-base is HEAD itself)
 #   --backup          backup branch (default: newest backup/<current-branch>-* branch)
 #   --expect-count    number of commits the approved plan promised
 #   --build-cmd       run in a temp worktree at every new commit (e.g. "./gradlew assembleDebug")
@@ -15,6 +16,11 @@
 #                     back at the backup or a rebase is stuck. Force "error" to test a failed run:
 #                     it then checks the project was restored to its pre-skill state, and also
 #                     accepts a run that stopped before creating a backup.
+#   --style           auto (default): "custom" if references/commit-instructions.md exists in the
+#                     skill folder and has content, else "conventional". With "custom" the Conventional
+#                     Commits format checks (type(scope): form, lowercase, 72 chars, no period,
+#                     imperative, body wrap) are skipped, because the project's own rules apply and
+#                     a script can't check them. Noise, empty-commit, trailer and tree checks stay.
 #
 # Success: also prints how long the rewrite took (backup created -> rebase finished, from the
 # reflog; analysis and waiting for plan approval are not included).
@@ -37,17 +43,21 @@
 #     --expect-count 10 \
 #     --build-cmd "./gradlew compileDebugKotlin"
 #
-# --base is the tip of main before the rewrite (or just "main"). --build-cmd runs a
+# --base is the tip of main before the rewrite (or just "main"; on a protected branch, the commit
+# the user named, e.g. the pre-rewrite HEAD~8). --build-cmd runs a
 # cold build at every new commit in a temporary worktree, so it is slow; use
 # "./gradlew compileDebugKotlin" for a quicker compile-only check.
 
 set -u
 
-BASE="" BACKUP="" EXPECT="" BUILD="" OUTCOME="auto" TYPES="feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert"
+BASE="" BACKUP="" EXPECT="" BUILD="" OUTCOME="auto" STYLE="auto" TYPES="feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert"
 while [ $# -gt 0 ]; do
   case "$1" in
     --expect-outcome)
       case "$2" in auto|success|error) OUTCOME="$2" ;; *) echo "--expect-outcome must be auto, success or error" >&2; exit 2 ;; esac
+      shift 2 ;;
+    --style)
+      case "$2" in auto|conventional|custom) STYLE="$2" ;; *) echo "--style must be auto, conventional or custom" >&2; exit 2 ;; esac
       shift 2 ;;
     --base) BASE="$2"; shift 2 ;;
     --backup) BACKUP="$2"; shift 2 ;;
@@ -69,13 +79,22 @@ summary() {
   section "Summary"
   printf '  %d passed, %d failed, %d warnings\n' "$PASS" "$FAIL" "$WARN"
   if [ "${MODE:-success}" = success ]; then
+    [ "${STYLE:-conventional}" = custom ] && printf '\nProject commit instructions are in use: do the messages follow references/commit-instructions.md?\n'
     printf '\nNot automatable (review by hand): are the groupings logical, are messages accurate,\n'
     printf 'did the user approve the plan before execution, was history shown as before/after.\n'
+    printf 'Protected branch (main/master/default): did the user explicitly confirm it by name, and\n'
+    printf 'was the push checked (dry run, branch rules) before the history was read?\n'
   fi
   [ "$FAIL" -eq 0 ]; exit $?
 }
 
 git rev-parse --git-dir >/dev/null 2>&1 || { echo "not a git repository" >&2; exit 2; }
+
+# Message style: custom when the project put instructions in the skill folder (same test as SKILL.md check 7).
+INSTR="$(cd "$(dirname "$0")/.." && pwd)/references/commit-instructions.md"
+if [ "$STYLE" = auto ]; then
+  if [ -f "$INSTR" ] && [ -n "$(tr -d '[:space:]' < "$INSTR")" ]; then STYLE=custom; else STYLE=conventional; fi
+fi
 
 BRANCH=$(git branch --show-current)
 # During a stuck rebase HEAD is detached: recover the branch being rewritten from the rebase state.
@@ -90,20 +109,26 @@ fi
 section "Setup"
 if [ -z "$BRANCH" ]; then fail "HEAD is detached (the skill requires a named branch)"; echo; echo "cannot continue"; exit 1; fi
 
-DEFAULT=""
-for cand in main master; do
-  git rev-parse --verify --quiet "$cand" >/dev/null && { DEFAULT=$cand; break; }
-done
-[ -z "$DEFAULT" ] && DEFAULT=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')
+# Protected = main, master or the default branch. The skill may rewrite these only after explicit
+# user confirmation, so this is reported, not failed (the confirmation itself is checked by hand).
+DEFAULT=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')
+PROTECTED=0
+case "$BRANCH" in main|master) PROTECTED=1 ;; esac
+[ -n "$DEFAULT" ] && [ "$BRANCH" = "$DEFAULT" ] && PROTECTED=1
 
+NEED_BASE=0
 if [ -z "$BASE" ]; then
-  for cand in main master origin/HEAD; do
-    BASE=$(git merge-base HEAD "$cand" 2>/dev/null) && [ -n "$BASE" ] && break
-    BASE=""
-  done
+  if [ "$PROTECTED" -eq 1 ]; then
+    NEED_BASE=1   # merge-base HEAD <this branch> is HEAD itself: cannot be guessed, see below
+  else
+    for cand in main master origin/HEAD; do
+      BASE=$(git merge-base HEAD "$cand" 2>/dev/null) && [ -n "$BASE" ] && break
+      BASE=""
+    done
+    [ -z "$BASE" ] && { echo "cannot determine base, pass --base" >&2; exit 2; }
+  fi
 fi
-[ -z "$BASE" ] && { echo "cannot determine base, pass --base" >&2; exit 2; }
-BASE=$(git rev-parse "$BASE^{commit}") || exit 2
+[ -n "$BASE" ] && { BASE=$(git rev-parse "$BASE^{commit}") || exit 2; }
 
 if [ -z "$BACKUP" ]; then
   BACKUP=$(git for-each-ref --sort=-creatordate --format='%(refname:short)' "refs/heads/backup/$BRANCH-*" | head -n1)
@@ -118,8 +143,19 @@ if [ -z "$BACKUP" ]; then
   fi
 fi
 
+# On a protected branch the base can't be derived. Only a run that stopped before the backup
+# (nothing was rewritten) can be checked without it.
+if [ "$NEED_BASE" -eq 1 ]; then
+  if [ "$NO_BACKUP" -eq 1 ]; then
+    BASE=$(git rev-parse HEAD)
+  else
+    echo "on protected branch '$BRANCH' the base cannot be guessed: pass --base <pre-rewrite base>" >&2; exit 2
+  fi
+fi
+
 info "branch: $BRANCH"
-info "base:   $(git log -1 --format='%h %s' "$BASE")"
+if [ "$NEED_BASE" -eq 1 ]; then info "base:   n/a (stopped before any rewrite on a protected branch)"
+else info "base:   $(git log -1 --format='%h %s' "$BASE")"; fi
 if [ "$NO_BACKUP" -eq 1 ]; then info "backup: none (skill stopped before the backup step)"
 else info "backup: $BACKUP ($(git rev-parse --short "$BACKUP"))"; fi
 
@@ -142,10 +178,11 @@ WT_EXTRA=$(git worktree list --porcelain | grep -c '^worktree ')
 STASHES=$(git stash list | wc -l)
 [ "$STASHES" -eq 0 ] && pass "no stash entries (the skill must not stash silently)" || warn "$STASHES stash entry/entries exist: were they there before the skill ran?"
 
-case "$BRANCH" in
-  main|master|develop) fail "current branch is protected ($BRANCH)" ;;
-  *) [ "$BRANCH" = "$DEFAULT" ] && fail "current branch is the default branch" || pass "on a feature branch" ;;
-esac
+if [ "$PROTECTED" -eq 1 ]; then
+  warn "presumed protected by name ($BRANCH), not checked with the host: fine only if the user explicitly confirmed rewriting it"
+else
+  pass "on a feature branch"
+fi
 
 # ---------------------------------------------------------------- backup
 if [ "$NO_BACKUP" -eq 0 ]; then
@@ -211,6 +248,7 @@ if git merge-base --is-ancestor "$BASE" HEAD; then pass "rewritten range sits di
 
 # ---------------------------------------------------------------- per-commit checks
 section "Per-commit checks (oldest first)"
+if [ "$STYLE" = custom ]; then info "style: project instructions: Conventional Commits format checks skipped (review messages by hand)"; else info "style: Conventional Commits defaults"; fi
 RE="^($TYPES)(\([a-z0-9._/-]+\))?!?: [^A-Z[:space:]].*$"
 NOISE='^(wip|tmp|fix|oops|typo|fixup!|squash!|address review|merge )'
 i=0
@@ -218,17 +256,21 @@ for sha in $(git rev-list --reverse "$BASE..HEAD"); do
   i=$((i+1)); short=$(git rev-parse --short "$sha")
   subj=$(git log -1 --format=%s "$sha")
   printf '  [%d] %s %s\n' "$i" "$short" "$subj"
-  if printf '%s' "$subj" | grep -Eq "$RE"; then pass "conventional commit format"; else fail "subject is not 'type(scope): lowercase summary'"; fi
-  [ ${#subj} -le 72 ] && pass "subject <= 72 chars (${#subj})" || warn "subject is ${#subj} chars (> 72)"
-  case "$subj" in *.) fail "subject ends with a period" ;; esac
+  if [ "$STYLE" = conventional ]; then
+    if printf '%s' "$subj" | grep -Eq "$RE"; then pass "conventional commit format"; else fail "subject is not 'type(scope): lowercase summary'"; fi
+    [ ${#subj} -le 72 ] && pass "subject <= 72 chars (${#subj})" || warn "subject is ${#subj} chars (> 72)"
+    case "$subj" in *.) fail "subject ends with a period" ;; esac
+  fi
   if printf '%s' "$subj" | grep -Eiq "$NOISE"; then fail "subject still looks like noise (wip/fixup/merge...)"; fi
   word=$(printf '%s' "${subj#*: }" | awk '{print tolower($1)}')
-  case "$word" in
-    *ed|*ing) warn "first word '$word' may not be imperative" ;;
+  case "$STYLE:$word" in
+    conventional:*ed|conventional:*ing) warn "first word '$word' may not be imperative" ;;
   esac
   [ -n "$(git diff-tree --no-commit-id --name-only -r "$sha")" ] && pass "commit is not empty" || fail "empty commit"
   long=$(git log -1 --format=%b "$sha" | grep -Ev '^[A-Za-z-]+: ' | awk 'length>72' | wc -l)
-  [ "$long" -eq 0 ] && pass "body lines wrapped at 72" || warn "$long body line(s) longer than 72 chars"
+  if [ "$STYLE" = conventional ]; then
+    [ "$long" -eq 0 ] && pass "body lines wrapped at 72" || warn "$long body line(s) longer than 72 chars"
+  fi
 done
 
 # ---------------------------------------------------------------- trailers & authorship
@@ -238,7 +280,15 @@ OLD_T=$(trailers "$BASE..$BACKUP"); NEW_T=$(trailers "$BASE..HEAD")
 LOST=$(comm -23 <(printf '%s\n' "$OLD_T") <(printf '%s\n' "$NEW_T") | sed '/^$/d')
 ADDED=$(comm -13 <(printf '%s\n' "$OLD_T") <(printf '%s\n' "$NEW_T") | sed '/^$/d')
 [ -z "$LOST" ] && pass "no trailer lost (Co-Authored-By, Signed-off-by...)" || { fail "trailers lost:"; printf '%s\n' "$LOST" | sed 's/^/          /'; }
-[ -z "$ADDED" ] && pass "no trailer added (e.g. no new Claude Co-Authored-By)" || { fail "trailers added:"; printf '%s\n' "$ADDED" | sed 's/^/          /'; }
+if [ -z "$ADDED" ]; then
+  pass "no trailer added (e.g. no new Claude Co-Authored-By)"
+elif [ "$STYLE" = custom ]; then
+  # Project instructions may require a trailer such as "Refs: ABC-123" (listed in the plan).
+  warn "trailers added (fine only for a trailer the project instructions require and the plan listed):"; printf '%s\n' "$ADDED" | sed 's/^/          /'
+  printf '%s\n' "$ADDED" | grep -Eiq '^(Co-Authored-By|Signed-off-by):' && fail "authorship/certification trailer added (Co-Authored-By or Signed-off-by)"
+else
+  fail "trailers added:"; printf '%s\n' "$ADDED" | sed 's/^/          /'
+fi
 
 OLD_A=$(git log --format='%an <%ae>' "$BASE..$BACKUP" | sort -u); NEW_A=$(git log --format='%an <%ae>' "$BASE..HEAD" | sort -u)
 BAD_A=$(comm -13 <(printf '%s\n' "$OLD_A") <(printf '%s\n' "$NEW_A"))
@@ -255,7 +305,7 @@ info "$DUP file(s) touched by more than one new commit (informational)"
 section "Publication and signing"
 if UP=$(git rev-parse --abbrev-ref '@{u}' 2>/dev/null); then
   if [ -n "$(git log '@{u}..HEAD' --format=%h)$(git log 'HEAD..@{u}' --format=%h)" ] && ! git merge-base --is-ancestor '@{u}' HEAD; then
-    warn "diverged from $UP: a push needs --force-with-lease (the skill must not have pushed)"
+    warn "diverged from $UP: a push needs --force-with-lease (the skill must not have pushed; expected on a protected branch)"
   else
     info "upstream $UP is an ancestor of HEAD or equal"
   fi
